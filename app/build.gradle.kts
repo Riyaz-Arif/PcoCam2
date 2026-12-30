@@ -6,7 +6,16 @@ plugins {
 android {
     namespace = "com.pococam"
     compileSdk = 35
-    defaultConfig { applicationId = "com.pococam"; minSdk = 29; targetSdk = 35; versionCode = 2; versionName = "0.2" }
+    defaultConfig { applicationId = "com.pococam"; minSdk = 29; targetSdk = 35; versionCode = 3; versionName = "0.3" }
+    buildTypes {
+        release {
+            isMinifyEnabled = true
+            isShrinkResources = true
+            signingConfig = signingConfigs.getByName("debug")
+            proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"))
+        }
+    }
+    lint { checkReleaseBuilds = false }
     buildFeatures { compose = true }
     compileOptions { sourceCompatibility = JavaVersion.VERSION_17; targetCompatibility = JavaVersion.VERSION_17 }
     kotlinOptions { jvmTarget = "17" }

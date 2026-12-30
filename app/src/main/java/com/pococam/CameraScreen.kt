@@ -10,6 +10,19 @@ import android.view.View
 import android.widget.Toast
 import androidx.camera.core.ImageCapture
 import androidx.camera.view.PreviewView
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
@@ -44,36 +57,12 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlin.math.roundToInt
-
-private val Accent = Color(0xFFFFC233)
-
-@Composable
-private fun Chip(text: String, selected: Boolean, onClick: () -> Unit) = Text(
-    text, color = if (selected) Color.Black else Color.White, fontSize = 13.sp,
-    fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
-    modifier = Modifier.clip(CircleShape).background(if (selected) Accent else Color(0x33FFFFFF))
-        .clickable(onClick = onClick).padding(horizontal = 12.dp, vertical = 7.dp))
-
-@Composable
-private fun Top(text: String, on: Boolean, onClick: () -> Unit) = Text(
-    text, Modifier.clickable(onClick = onClick).padding(8.dp), if (on) Accent else Color.White, 14.sp)
-
-@Composable
-private fun Strip(content: @Composable RowScope.() -> Unit) = Row(
-    Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 12.dp, vertical = 4.dp),
-    horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically, content = content)
-
-@Composable
-private fun Dial(label: String, value: Float, range: ClosedFloatingPointRange<Float>, onChange: (Float) -> Unit) =
-    Row(Modifier.padding(horizontal = 16.dp).height(34.dp), verticalAlignment = Alignment.CenterVertically) {
-        Text(label, Modifier.width(96.dp), Color.White, fontSize = 12.sp)
-        Slider(value, onChange, valueRange = range)
-    }
 
 @Composable
 fun CameraScreen() {
@@ -103,6 +92,12 @@ fun CameraScreen() {
     var pending by remember { mutableIntStateOf(0) }
     var last by remember { mutableStateOf<Uri?>(null) }
     var time by remember { mutableFloatStateOf(0f) }
+    var timer by remember { mutableIntStateOf(0) }
+    var countdown by remember { mutableIntStateOf(0) }
+    var grid by remember { mutableStateOf(false) }
+    var focus by remember { mutableStateOf<Offset?>(null) }
+    var turns by remember { mutableIntStateOf(0) }
+    val flashAlpha = remember { Animatable(0f) }
 
     fun toast(s: String) = Toast.makeText(context, s, Toast.LENGTH_SHORT).show()
     fun applyFlash() = engine.setFlash(
@@ -128,7 +123,7 @@ fun CameraScreen() {
     LaunchedEffect(look, mode) {
         val paint = Paint()
         if (mode != Mode.HIRES) paint.colorFilter = ColorMatrixColorFilter(look.matrix)
-        view.setLayerType(View.LAYER_TYPE_HARDWARE, paint)
+        view.setLayerType(if (look == Processing.Look.NATURAL) View.LAYER_TYPE_NONE else View.LAYER_TYPE_HARDWARE, paint)
     }
 
     fun shoot() {
@@ -140,6 +135,9 @@ fun CameraScreen() {
         val useFlash = flash == 1 || flash == 2
         scope.launch {
             try {
+                if (timer > 0) for (n in timer downTo 1) { countdown = n; delay(1000) }
+                countdown = 0
+                launch { flashAlpha.snapTo(0.7f); flashAlpha.animateTo(0f, tween(260)) }
                 if (m == Mode.HIRES) {
                     val uri = engine.takeToGallery()
                     last = uri
@@ -204,24 +202,30 @@ fun CameraScreen() {
         } }
     }
     fun select(m: Mode) { if (!shooting) { mode = m; panel = "" } }
+    val dim by animateFloatAsState(if (ready) 0f else 1f, tween(280), label = "dim")
+    val ring = remember { Animatable(1f) }
+    LaunchedEffect(focus) { if (focus != null) { ring.snapTo(1.6f); ring.animateTo(1f, spring(0.5f)); delay(700); focus = null } }
 
-    Column(Modifier.fillMaxSize()) {
-        Row(Modifier.fillMaxWidth().height(48.dp).padding(horizontal = 20.dp),
+    Column(Modifier.fillMaxSize().background(Brush.verticalGradient(listOf(Color(0xFF15151C), Color.Black)))) {
+        Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp).glass(CircleShape).padding(horizontal = 6.dp),
             Arrangement.SpaceBetween, Alignment.CenterVertically) {
-            Top("⚡ " + listOf("Off", "Auto", "On", "Torch")[flash], flash != 0) { flash = (flash + 1) % 4; applyFlash() }
-            Top("AI", dr) { dr = !dr }
+            IconButtonGlass(Icon.FLASH, flash != 0, listOf("Off", "Auto", "On", "Torch")[flash]) { flash = (flash + 1) % 4; applyFlash() }
+            IconButtonGlass(Icon.TIMER, timer != 0, if (timer == 0) "Timer" else "${timer}s") { timer = when (timer) { 0 -> 3; 3 -> 10; else -> 0 } }
+            IconButtonGlass(Icon.ENHANCE, dr, "Enhance") { dr = !dr }
+            IconButtonGlass(Icon.GRID, grid, "Grid") { grid = !grid }
             if (mode != Mode.HIRES) {
-                Top("AR", ar != ArFx.OFF) { panel = if (panel == "AR") "" else "AR" }
-                Top("Filters", look != Processing.Look.NATURAL) { panel = if (panel == "Filters") "" else "Filters" }
+                IconButtonGlass(Icon.AR, ar != ArFx.OFF, "AR") { panel = if (panel == "AR") "" else "AR" }
+                IconButtonGlass(Icon.FILTER, look != Processing.Look.NATURAL, "Filters") { panel = if (panel == "Filters") "" else "Filters" }
             }
         }
 
-        Box(Modifier.fillMaxWidth().aspectRatio(3f / 4f).clipToBounds()) {
+        Box(Modifier.fillMaxWidth().aspectRatio(3f / 4f).clip(RoundedCornerShape(24.dp))) {
             AndroidView({ view }, Modifier.fillMaxSize().graphicsLayer(scaleX = extraZoom, scaleY = extraZoom))
             Canvas(Modifier.fillMaxSize()
                 .pointerInput(Unit) {
                     detectTapGestures { p ->
                         panel = ""
+                        focus = p
                         val x = (p.x - size.width / 2f) / extraZoom + size.width / 2f
                         val y = (p.y - size.height / 2f) / extraZoom + size.height / 2f
                         engine.focusAt(view.meteringPointFactory.createPoint(x, y))
@@ -233,15 +237,31 @@ fun CameraScreen() {
                         val step = if (moved < -120f) 1 else if (moved > 120f) -1 else 0
                         Mode.entries.getOrNull(mode.ordinal + step)?.let { if (step != 0) select(it) }
                     }) { _, dx -> moved += dx }
-                }) { drawIntoCanvas { drawAr(it.nativeCanvas, ar, size.width, size.height, time) } }
+                }) {
+                drawIntoCanvas { drawAr(it.nativeCanvas, ar, size.width, size.height, time) }
+                if (grid) for (i in 1..2) {
+                    val c = Color(0x55FFFFFF)
+                    drawLine(c, Offset(size.width * i / 3, 0f), Offset(size.width * i / 3, size.height), 2f)
+                    drawLine(c, Offset(0f, size.height * i / 3), Offset(size.width, size.height * i / 3), 2f)
+                }
+                focus?.let { drawCircle(Accent, 34.dp.toPx() * ring.value, it, style = Stroke(2.dp.toPx())) }
+                if (dim > 0f) drawRect(Color.Black, alpha = dim)
+                if (flashAlpha.value > 0f) drawRect(Color.White, alpha = flashAlpha.value)
+            }
 
-            if (shooting && (mode == Mode.NIGHT || mode == Mode.PHOTO))
-                Text("Hold still", Modifier.align(Alignment.TopCenter).padding(12.dp), Color.White, 14.sp)
-            if (pending > 0) Text("Processing…", Modifier.align(Alignment.TopEnd).padding(12.dp), Accent, 12.sp)
+            if (countdown > 0) Text("$countdown", Modifier.align(Alignment.Center), Color.White, 96.sp)
+            if (shooting && countdown == 0 && (mode == Mode.NIGHT || mode == Mode.PHOTO))
+                Text("Hold still", Modifier.align(Alignment.TopCenter).padding(12.dp).glass(CircleShape)
+                    .padding(horizontal = 14.dp, vertical = 6.dp), Color.White, 13.sp)
 
-            Column(Modifier.align(Alignment.BottomCenter).padding(bottom = 10.dp), horizontalAlignment = Alignment.CenterHorizontally) {
-                if (panel == "Filters") Strip { Processing.Look.entries.forEach { Chip(it.label, look == it) { look = it } } }
-                if (panel == "AR") Strip { ArFx.entries.forEach { Chip(it.label, ar == it) { ar = it } } }
+            Column(Modifier.align(Alignment.BottomCenter).padding(bottom = 12.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                AnimatedVisibility(panel == "Filters", enter = fadeIn() + slideInVertically { it }, exit = fadeOut() + slideOutVertically { it }) {
+                    Strip { Processing.Look.entries.forEach { Swatch(it.label, lookColors(it), "", look == it) { look = it } } }
+                }
+                AnimatedVisibility(panel == "AR", enter = fadeIn() + slideInVertically { it }, exit = fadeOut() + slideOutVertically { it }) {
+                    Strip { ArFx.entries.forEach {
+                        Swatch(it.label, listOf(Color(0xFF3A3A55), Color(0xFF15151C)), it.glyph.ifEmpty { "∅" }, ar == it) { ar = it } } }
+                }
                 if (panel == "" && mode == Mode.PORTRAIT) Dial("Blur", blur, 0.2f..1f) { blur = it }
                 if (panel == "" && mode == Mode.PRO) {
                     fun update(n: Manual) { manual = n; engine.setManual(n) }
@@ -271,39 +291,28 @@ fun CameraScreen() {
                         Chip("Reset", false) { update(Manual()) }
                     }
                 }
-                Row(Modifier.clip(CircleShape).background(Color(0x66000000)).padding(4.dp),
-                    horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                    listOf(1f, 2f, 5f, 10f).forEach { z ->
-                        Box(Modifier.size(36.dp).clip(CircleShape).background(if (zoom == z) Color.White else Color.Transparent)
-                            .clickable { zoom = z; extraZoom = engine.setZoom(z) }, Alignment.Center) {
-                            Text("${z.toInt()}×", color = if (zoom == z) Color.Black else Color.White, fontSize = 12.sp)
-                        }
-                    }
+                val zooms = listOf(1f, 2f, 5f, 10f)
+                Sliding(zooms.map { "${it.toInt()}×" }, zooms.indexOf(zoom), 46.dp, Modifier.glass(CircleShape).padding(4.dp)) {
+                    zoom = zooms[it]; extraZoom = engine.setZoom(zoom)
                 }
             }
         }
 
-        Column(Modifier.weight(1f).fillMaxWidth(), verticalArrangement = Arrangement.SpaceEvenly) {
-            Row(Modifier.fillMaxWidth(), Arrangement.SpaceEvenly) {
-                Mode.entries.forEach {
-                    Text(it.label.uppercase(), Modifier.clickable { select(it) }.padding(6.dp),
-                        if (mode == it) Accent else Color.White, 12.sp,
-                        fontWeight = if (mode == it) FontWeight.Bold else FontWeight.Normal)
-                }
-            }
+        Column(Modifier.weight(1f).fillMaxWidth(), verticalArrangement = Arrangement.SpaceEvenly,
+            horizontalAlignment = Alignment.CenterHorizontally) {
+            Sliding(Mode.entries.map { it.label.removePrefix("Super ") }, mode.ordinal, 68.dp,
+                Modifier.glass(CircleShape).padding(4.dp)) { select(Mode.entries[it]) }
             Row(Modifier.fillMaxWidth(), Arrangement.SpaceEvenly, Alignment.CenterVertically) {
-                Box(Modifier.size(52.dp).clip(CircleShape).background(Color(0xFF222222)).clickable {
+                Box(Modifier.size(54.dp).springClick {
                     last?.let {
                         try { context.startActivity(Intent(Intent.ACTION_VIEW, it).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)) }
                         catch (e: Exception) { toast("No gallery app found") }
                     } ?: toast("Take a photo first")
-                }) { thumb?.let { Image(it, "Last photo", Modifier.fillMaxSize(), contentScale = ContentScale.Crop) } }
-                Box(Modifier.size(76.dp).border(3.dp, Color.White, CircleShape).padding(7.dp).clip(CircleShape)
-                    .background(if (shooting) Color.Gray else if (mode == Mode.NIGHT) Accent else Color.White)
-                    .clickable { shoot() })
-                Box(Modifier.size(52.dp).clip(CircleShape).background(Color(0xFF222222))
-                    .clickable { if (!shooting) front = !front }, Alignment.Center) {
-                    Text("⟲", color = Color.White, fontSize = 26.sp)
+                }.glass(CircleShape)) { thumb?.let { Image(it, "Last photo", Modifier.fillMaxSize().clip(CircleShape), contentScale = ContentScale.Crop) } }
+                Shutter(shooting, pending > 0, mode == Mode.NIGHT) { shoot() }
+                val angle by animateFloatAsState(turns * 180f, spring(0.6f, 200f), label = "flip")
+                Box(Modifier.size(54.dp).springClick { if (!shooting) { front = !front; turns++ } }.glass(CircleShape), Alignment.Center) {
+                    Glyph(Icon.FLIP, Color.White, Modifier.size(26.dp).graphicsLayer(rotationZ = angle))
                 }
             }
         }

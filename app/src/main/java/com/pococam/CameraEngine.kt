@@ -40,6 +40,8 @@ data class Limits(val iso: IntRange? = null, val shutter: LongRange? = null, val
 @androidx.annotation.OptIn(ExperimentalCamera2Interop::class)
 class CameraEngine(private val context: Context) {
     private val executor = ContextCompat.getMainExecutor(context)
+    // Photos are decoded here so the screen never freezes.
+    private val worker = java.util.concurrent.Executors.newSingleThreadExecutor()
     private var camera: Camera? = null
     private var capture: ImageCapture? = null
     var usingExtension = false; private set
@@ -154,7 +156,7 @@ class CameraEngine(private val context: Context) {
     }
 
     suspend fun take(): Shot = suspendCoroutine { c ->
-        capture!!.takePicture(executor, object : ImageCapture.OnImageCapturedCallback() {
+        capture!!.takePicture(worker, object : ImageCapture.OnImageCapturedCallback() {
             override fun onCaptureSuccess(image: ImageProxy) {
                 try { c.resume(Shot(image.toBitmap(), image.imageInfo.rotationDegrees)) }
                 catch (e: Throwable) { c.resumeWithException(e) }
@@ -174,5 +176,5 @@ class CameraEngine(private val context: Context) {
         })
     }
 
-    fun release() = orientation.disable()
+    fun release() { orientation.disable(); worker.shutdown() }
 }

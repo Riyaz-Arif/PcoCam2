@@ -26,6 +26,14 @@ object Processing {
             .33f,.59f,.11f,0f,-4f,  .33f,.59f,.11f,0f,-4f,  .33f,.59f,.11f,0f,-4f,  0f,0f,0f,1f,0f))
     }
 
+    /** Splits rows across CPU cores. */
+    private fun parallel(h: Int, block: (Int, Int) -> Unit) {
+        val n = Runtime.getRuntime().availableProcessors().coerceIn(1, 8)
+        val band = (h + n - 1) / n
+        (0 until h step band).map { from -> Thread { block(from, min(h, from + band)) }.apply { start() } }
+            .forEach { it.join() }
+    }
+
     private fun luma(p: Int) = ((p shr 16 and 255) * 77 + (p shr 8 and 255) * 150 + (p and 255) * 29) shr 8
     private fun clamp(v: Int) = if (v < 0) 0 else if (v > 255) 255 else v
     private fun rgb(r: Int, g: Int, b: Int) = -0x1000000 or (r shl 16) or (g shl 8) or b
@@ -50,7 +58,7 @@ object Processing {
             val out = lifted - 0.12f * strength * t * t * t
             if (l == 0) 1f else min(1.6f, out / t)
         }
-        for (y in 0 until h) {
+        parallel(h) { from, to -> for (y in from until to) {
             val fy = ((y + 0.5f) / cell - 0.5f).coerceIn(0f, gh - 1f)
             val y0 = fy.toInt(); val y1 = min(y0 + 1, gh - 1); val ty = fy - y0
             for (x in 0 until w) {
@@ -65,7 +73,7 @@ object Processing {
                 if (mx * g > 255f) g = max(1f, 255f / mx) // never clip while brightening
                 px[y * w + x] = rgb(clamp((r * g).toInt()), clamp((gr * g).toInt()), clamp((b * g).toInt()))
             }
-        }
+        } }
     }
 
     /**
@@ -75,30 +83,46 @@ object Processing {
     fun denoise(px: IntArray, w: Int, h: Int, strength: Float) {
         val limit = (8 + 18 * strength).toInt()
         val keep = (256 * (1f - strength)).toInt().coerceIn(0, 256)
-        val rows = Array(5) { IntArray(w) }
-        val lum = Array(5) { IntArray(w) }
-        fun load(y: Int) {
-            val slot = y % 5
-            px.copyInto(rows[slot], 0, y * w, y * w + w)
-            for (x in 0 until w) lum[slot][x] = luma(rows[slot][x])
-        }
-        for (y in 0 until min(3, h)) load(y)
-        for (y in 0 until h) {
-            if (y > 0 && y + 2 < h) load(y + 2)
-            for (x in 0 until w) {
-                val c = rows[y % 5][x]
-                val cl = lum[y % 5][x]
-                var r = 0; var g = 0; var b = 0; var n = 0
-                for (yy in max(0, y - 2)..min(h - 1, y + 2)) {
-                    val row = rows[yy % 5]; val l = lum[yy % 5]
-                    for (xx in max(0, x - 2)..min(w - 1, x + 2)) {
-                        if (abs(l[xx] - cl) <= limit) {
-                            val p = row[xx]
-                            r += p shr 16 and 255; g += p shr 8 and 255; b += p and 255; n++
+        // Save the rows next to each band edge before any thread overwrites them.
+        val n = Runtime.getRuntime().availableProcessors().coerceIn(1, 8)
+        val band = (h + n - 1) / n
+        val edges = HashMap<Int, IntArray>()
+        for (from in 0 until h step band) for (y in from - 2..from + 1)
+            if (y in 0 until h) edges[y] = px.copyOfRange(y * w, y * w + w)
+        parallel(h) { from, to ->
+            val rows = Array(5) { IntArray(w) }
+            val lum = Array(5) { IntArray(w) }
+            fun load(y: Int) {
+                val slot = y % 5
+                val saved = if (y < from || y >= to) edges[y] else null
+                if (saved != null) saved.copyInto(rows[slot]) else px.copyInto(rows[slot], 0, y * w, y * w + w)
+                for (x in 0 until w) lum[slot][x] = luma(rows[slot][x])
+            }
+            for (y in max(0, from - 2)..min(h - 1, from + 2)) load(y)
+            for (y in from until to) {
+                if (y > from && y + 2 < h) load(y + 2)
+                for (x in 0 until w) {
+                    val c = rows[y % 5][x]
+                    val cl = lum[y % 5][x]
+                    var r = 0; var g = 0; var b = 0; var count = 0
+                    for (yy in max(0, y - 2)..min(h - 1, y + 2)) {
+                        val row = rows[yy % 5]; val l = lum[yy % 5]
+                        for (xx in max(0, x - 2)..min(w - 1, x + 2)) {
+                            if (abs(l[xx] - cl) <= limit) {
+                                val p = row[xx]
+                                r += p shr 16 and 255; g += p shr 8 and 255; b += p and 255; count++
+                            }
                         }
                     }
+                    var out = mix(rgb(r / count, g / count, b / count), c, keep)
+                    // Restore detail on real edges only, so flat areas stay clean.
+                    val l = min(w - 1, x + 2); val detail = cl - (lum[y % 5][l] + lum[y % 5][max(0, x - 2)]) / 2
+                    if (abs(detail) > limit) {
+                        val boost = (detail - if (detail > 0) limit else -limit) / 4
+                        out = rgb(clamp((out shr 16 and 255) + boost), clamp((out shr 8 and 255) + boost), clamp((out and 255) + boost))
+                    }
+                    px[y * w + x] = out
                 }
-                px[y * w + x] = mix(rgb(r / n, g / n, b / n), c, keep)
             }
         }
     }
@@ -111,9 +135,18 @@ object Processing {
             val v = s + 0.012f * (1f - t).pow(3) - 0.035f * t.pow(4)
             clamp((v * 255f + 0.5f).toInt())
         }
-        for (i in px.indices) {
-            val p = px[i]
-            px[i] = rgb(lut[p shr 16 and 255], lut[p shr 8 and 255], lut[p and 255])
+        parallel(px.size) { from, to ->
+            for (i in from until to) {
+                val p = px[i]
+                val r = lut[p shr 16 and 255]; val g = lut[p shr 8 and 255]; val b = lut[p and 255]
+                // Vibrance: lift dull colours more than already strong ones (kinder to skin).
+                val boost = 30 - (max(r, max(g, b)) - min(r, min(g, b))) / 6
+                val y = (r * 77 + g * 150 + b * 29) shr 8
+                px[i] = if (boost <= 0) rgb(r, g, b) else rgb(
+                    clamp(y + (r - y) * (256 + boost) / 256),
+                    clamp(y + (g - y) * (256 + boost) / 256),
+                    clamp(y + (b - y) * (256 + boost) / 256))
+            }
         }
     }
 
